@@ -55,24 +55,24 @@ func (s *StreamType) UnmarshalJSON(i []byte) error {
 type PayloadType int
 
 const (
-	INVALID PayloadType = iota // for invalid LSP message
-	JSON
-	RAW
-	RAW_START
-	RAW_END
+	Invalid PayloadType = iota // for invalid LSP message
+	Json
+	Raw
+	RawStart
+	RawEnd
 )
 
 func (t PayloadType) String() string {
 	switch t {
-	case INVALID:
+	case Invalid:
 		return "invalid"
-	case JSON:
+	case Json:
 		return "json"
-	case RAW:
+	case Raw:
 		return "raw"
-	case RAW_START:
+	case RawStart:
 		return "start"
-	case RAW_END:
+	case RawEnd:
 		return "end"
 	default:
 		return ""
@@ -82,15 +82,15 @@ func (t PayloadType) String() string {
 func (t *PayloadType) UnmarshalJSON(i []byte) error {
 	switch string(i) {
 	case `"invalid"`:
-		*t = INVALID
+		*t = Invalid
 	case `"json"`:
-		*t = JSON
+		*t = Json
 	case `"raw"`:
-		*t = RAW
+		*t = Raw
 	case `"start"`:
-		*t = RAW_START
+		*t = RawStart
 	case `"end"`:
-		*t = RAW_END
+		*t = RawEnd
 	default:
 		return errors.New("invalid payload type: " + string(i))
 	}
@@ -112,7 +112,7 @@ func (l *LogData) String() string {
 	builder.WriteString(" ")
 	builder.WriteString(l.PayloadType.String())
 	builder.WriteString(": ")
-	if l.PayloadType == JSON {
+	if l.PayloadType == Json {
 		buf := bytes.NewBuffer(nil)
 		err := json.Indent(buf, []byte(l.Payload), "", "  ")
 		if err != nil {
@@ -148,7 +148,7 @@ func sendMessage(t StreamType, p PayloadType, value string, ch chan<- LogData) {
 }
 
 func logError(logger *slog.Logger, err error) {
-	logger.Error(err.Error(), "type", STDERR.String(), "payload", RAW_END.String())
+	logger.Error(err.Error(), "type", STDERR.String(), "payload", RawEnd.String())
 	value := err.Error()
 	_, _ = os.Stderr.WriteString(value)
 }
@@ -156,10 +156,10 @@ func logError(logger *slog.Logger, err error) {
 type ContentHeaderParserState int
 
 const (
-	INITIAL ContentHeaderParserState = iota
-	IN_HEADER
-	IN_LENGTH
-	IN_NEWLINES
+	Initial ContentHeaderParserState = iota
+	InHeader
+	InLength
+	InNewlines
 )
 
 type ContentHeaderParser struct {
@@ -175,7 +175,7 @@ func NewContentHeaderParser() *ContentHeaderParser {
 }
 
 func (p *ContentHeaderParser) reset() {
-	p.state = INITIAL
+	p.state = Initial
 	p.pos = 0
 	p.sb.Reset()
 }
@@ -183,8 +183,8 @@ func (p *ContentHeaderParser) reset() {
 func (p *ContentHeaderParser) Parse(buffer *bytes.Buffer) (int, error) {
 START:
 	switch p.state {
-	case INITIAL, IN_HEADER:
-		p.state = IN_HEADER
+	case Initial, InHeader:
+		p.state = InHeader
 		header := []byte("Content-Length: ")
 		for ; p.pos < len(header); p.pos++ {
 			r, e := buffer.ReadByte()
@@ -197,11 +197,11 @@ START:
 				return -1, fmt.Errorf("invalid message header: '%s'", buffer.String())
 			}
 		}
-		p.state = IN_LENGTH
+		p.state = InLength
 		p.pos = 0
 		p.sb.Reset()
 		goto START
-	case IN_LENGTH:
+	case InLength:
 		for {
 			r, e := buffer.ReadByte()
 			if e != nil {
@@ -216,10 +216,10 @@ START:
 			}
 			p.sb.WriteByte(r)
 		}
-		p.state = IN_NEWLINES
+		p.state = InNewlines
 		p.pos = 0
 		goto START
-	case IN_NEWLINES:
+	case InNewlines:
 		newlines := []byte("\n\r\n")
 		for ; p.pos < len(newlines); p.pos++ {
 			if r, e := buffer.ReadByte(); e != nil || r != newlines[p.pos] {
@@ -265,7 +265,7 @@ func intercept(ctx context.Context, t StreamType, reader io.Reader, writer io.Wr
 			ch <- LogData{
 				Timestamp:   time.Now(),
 				StreamType:  t,
-				PayloadType: RAW,
+				PayloadType: Raw,
 				Payload:     string(tmp[:n]),
 			}
 			_, _ = writer.Write(tmp[:n]) //FIXME: write error handling
@@ -281,7 +281,7 @@ func intercept(ctx context.Context, t StreamType, reader io.Reader, writer io.Wr
 					ch <- LogData{
 						Timestamp:   time.Now(),
 						StreamType:  t,
-						PayloadType: INVALID,
+						PayloadType: Invalid,
 						Payload:     err.Error(),
 					}
 					_, _ = writer.Write(tmp[:n]) //FIXME: write error handling
@@ -301,7 +301,7 @@ func intercept(ctx context.Context, t StreamType, reader io.Reader, writer io.Wr
 		ch <- LogData{
 			Timestamp:   time.Now(),
 			StreamType:  t,
-			PayloadType: JSON,
+			PayloadType: Json,
 			Payload:     string(payload),
 		}
 		_, _ = fmt.Fprintf(writer, "Content-Length: %d\r\n\r\n", len(payload))
@@ -330,8 +330,8 @@ func Run(name string, args []string, logger *slog.Logger) {
 	}()
 	go record(ctx, ch, logger)
 
-	sendMessage(STDERR, RAW_START, fmt.Sprintf("run: %s %s", name, args), ch)
-	sendMessage(STDERR, RAW, formatEnv(), ch)
+	sendMessage(STDERR, RawStart, fmt.Sprintf("run: %s %s", name, args), ch)
+	sendMessage(STDERR, Raw, formatEnv(), ch)
 
 	cmd := exec.Command(name, args...)
 	stdinPipe, err := cmd.StdinPipe()
@@ -366,5 +366,5 @@ func Run(name string, args []string, logger *slog.Logger) {
 		logError(logger, fmt.Errorf("failed to wait command: %v", err))
 		return
 	}
-	sendMessage(STDERR, RAW_END, fmt.Sprintf("command exited with: %d", cmd.ProcessState.ExitCode()), ch)
+	sendMessage(STDERR, RawEnd, fmt.Sprintf("command exited with: %d", cmd.ProcessState.ExitCode()), ch)
 }
