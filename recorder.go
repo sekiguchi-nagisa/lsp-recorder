@@ -1,313 +1,29 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-type StreamType int
-
-const (
-	STDIN StreamType = iota
-	STDOUT
-	STDERR
-)
-
-func (s StreamType) String() string {
-	switch s {
-	case STDIN:
-		return "<stdin>"
-	case STDOUT:
-		return "<stdout>"
-	case STDERR:
-		return "<stderr>"
-	default:
-		return ""
-	}
-}
-
-func (s *StreamType) UnmarshalJSON(i []byte) error {
-	switch string(i) {
-	case `"<stdin>"`:
-		*s = STDIN
-	case `"<stdout>"`:
-		*s = STDOUT
-	case `"<stderr>"`:
-		*s = STDERR
-	default:
-		return errors.New("invalid stream type: " + string(i))
-	}
-	return nil
-}
-
-type PayloadType int
-
-const (
-	Invalid PayloadType = iota // for invalid LSP message
-	Json
-	Raw
-	RawStart
-	RawEnd
-)
-
-func (t PayloadType) String() string {
-	switch t {
-	case Invalid:
-		return "invalid"
-	case Json:
-		return "json"
-	case Raw:
-		return "raw"
-	case RawStart:
-		return "start"
-	case RawEnd:
-		return "end"
-	default:
-		return ""
-	}
-}
-
-func (t *PayloadType) UnmarshalJSON(i []byte) error {
-	switch string(i) {
-	case `"invalid"`:
-		*t = Invalid
-	case `"json"`:
-		*t = Json
-	case `"raw"`:
-		*t = Raw
-	case `"start"`:
-		*t = RawStart
-	case `"end"`:
-		*t = RawEnd
-	default:
-		return errors.New("invalid payload type: " + string(i))
-	}
-	return nil
-}
-
-type LogData struct {
-	Timestamp   time.Time   `json:"timestamp"`
-	StreamType  StreamType  `json:"type"`
-	PayloadType PayloadType `json:"payload"`
-	Payload     string      `json:"msg"`
-}
-
-func (l *LogData) String() string {
-	builder := strings.Builder{}
-	builder.WriteString(l.Timestamp.Format("2006-01-02 15:04:05.000-07"))
-	builder.WriteString(" ")
-	builder.WriteString(l.StreamType.String())
-	builder.WriteString(" ")
-	builder.WriteString(l.PayloadType.String())
-	builder.WriteString(": ")
-	if l.PayloadType == Json {
-		buf := bytes.NewBuffer(nil)
-		err := json.Indent(buf, []byte(l.Payload), "", "  ")
-		if err != nil {
-			return ""
-		}
-		builder.WriteString("\n")
-		builder.Write(buf.Bytes())
-	} else {
-		builder.WriteString(l.Payload)
-	}
-	return builder.String()
-}
-
-func record(ctx context.Context, ch <-chan LogData, logger *slog.Logger) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case v := <-ch:
-			logger.Info(v.Payload, "timestamp", v.Timestamp.Format(time.RFC3339Nano),
-				"type", v.StreamType.String(), "payload", v.PayloadType.String())
-		}
-	}
-}
-
-func sendMessage(t StreamType, p PayloadType, value string, ch chan<- LogData) {
-	ch <- LogData{
-		Timestamp:   time.Now(),
-		StreamType:  t,
-		PayloadType: p,
-		Payload:     value,
-	}
-}
-
-func logError(logger *slog.Logger, err error) {
-	logger.Error(err.Error(), "type", STDERR.String(), "payload", RawEnd.String())
-	value := err.Error()
-	_, _ = os.Stderr.WriteString(value)
-}
-
-type ContentHeaderParserState int
-
-const (
-	Initial ContentHeaderParserState = iota
-	InHeader
-	InLength
-	InNewlines
-)
-
-type ContentHeaderParser struct {
-	state ContentHeaderParserState
-	pos   int
-	sb    strings.Builder
-}
-
-func NewContentHeaderParser() *ContentHeaderParser {
-	c := ContentHeaderParser{}
-	c.reset()
-	return &c
-}
-
-func (p *ContentHeaderParser) reset() {
-	p.state = Initial
-	p.pos = 0
-	p.sb.Reset()
-}
-
-func (p *ContentHeaderParser) Parse(buffer *bytes.Buffer) (int, error) {
-START:
-	switch p.state {
-	case Initial, InHeader:
-		p.state = InHeader
-		header := []byte("Content-Length: ")
-		for ; p.pos < len(header); p.pos++ {
-			r, e := buffer.ReadByte()
-			p.sb.WriteByte(r)
-			if e != nil && errors.Is(e, io.EOF) {
-				return -1, e // suspend
-			}
-			if r != header[p.pos] || e != nil {
-				p.reset()
-				return -1, fmt.Errorf("invalid message header: '%s'", buffer.String())
-			}
-		}
-		p.state = InLength
-		p.pos = 0
-		p.sb.Reset()
-		goto START
-	case InLength:
-		for {
-			r, e := buffer.ReadByte()
-			if e != nil {
-				if errors.Is(e, io.EOF) {
-					return -1, e // suspend
-				}
-				p.reset()
-				return -1, errors.New("content length must be end with \\r\\n\\r\\n")
-			}
-			if r == '\r' {
-				break
-			}
-			p.sb.WriteByte(r)
-		}
-		p.state = InNewlines
-		p.pos = 0
-		goto START
-	case InNewlines:
-		newlines := []byte("\n\r\n")
-		for ; p.pos < len(newlines); p.pos++ {
-			if r, e := buffer.ReadByte(); e != nil || r != newlines[p.pos] {
-				if e != nil && errors.Is(e, io.EOF) {
-					return -1, e // suspend
-				}
-				p.reset()
-				return -1, errors.New("content length must be end with \\r\\n\\r\\n")
-			}
-		}
-		n, e := strconv.Atoi(p.sb.String())
-		p.reset()
-		if e != nil {
-			return -1, e
-		}
-		if n <= 0 {
-			return -1, errors.New("content length must be greater than 0")
-		}
-		return n, nil
-	}
-	p.reset()
-	return -1, io.EOF
-}
-
-func intercept(ctx context.Context, t StreamType, reader io.Reader, writer io.Writer, ch chan<- LogData) {
-	chParser := NewContentHeaderParser()
-	buf := bytes.Buffer{}
-	buf.Grow(2048)
-	requiredPayloadLen := -1
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-		tmp := make([]byte, 1024)
-		n, _ := reader.Read(tmp) //FIXME: read error handling
-		if n == 0 {
-			continue // skip empty data
-		}
-
-		if t == STDERR {
-			ch <- LogData{
-				Timestamp:   time.Now(),
-				StreamType:  t,
-				PayloadType: Raw,
-				Payload:     string(tmp[:n]),
-			}
-			_, _ = writer.Write(tmp[:n]) //FIXME: write error handling
-			continue
-		}
-
-		// extract message payload
-		buf.Write(tmp[:n])
-		if requiredPayloadLen < 0 {
-			num, err := chParser.Parse(&buf)
-			if err != nil {
-				if err != io.EOF {
-					ch <- LogData{
-						Timestamp:   time.Now(),
-						StreamType:  t,
-						PayloadType: Invalid,
-						Payload:     err.Error(),
-					}
-					_, _ = writer.Write(tmp[:n]) //FIXME: write error handling
-				}
-				continue
-			}
-			requiredPayloadLen = num
-		}
-
-		if buf.Len() < requiredPayloadLen {
-			continue
-		}
-
-		payload := make([]byte, requiredPayloadLen)
-		_, _ = buf.Read(payload)
-		requiredPayloadLen = -1
-		ch <- LogData{
-			Timestamp:   time.Now(),
-			StreamType:  t,
-			PayloadType: Json,
-			Payload:     string(payload),
-		}
-		_, _ = fmt.Fprintf(writer, "Content-Length: %d\r\n\r\n", len(payload))
-		_, _ = writer.Write(payload) //FIXME: write error handling
-	}
-}
+// shutdownGrace bounds how long the recorder waits for the remaining output once the
+// language server has been reaped. A server may leave a helper process behind that
+// inherits stdout/stderr and keeps the pipes open forever, so the wait must be bounded
+// instead of waiting for the writes to stop.
+const shutdownGrace = 100 * time.Millisecond
 
 func formatEnv() string {
 	sb := strings.Builder{}
@@ -321,50 +37,291 @@ func formatEnv() string {
 	return sb.String()
 }
 
-func Run(name string, args []string, logger *slog.Logger) {
-	ch := make(chan LogData, 32)
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer func() {
-		time.Sleep(100 * time.Millisecond)
-		stop()
-	}()
-	go record(ctx, ch, logger)
+type Message struct {
+	raw     []byte // every byte read for this message: the relays forward exactly these
+	payload []byte // the LSP payload, for the log
+}
 
-	sendMessage(STDERR, RawStart, fmt.Sprintf("run: %s %s", name, args), ch)
-	sendMessage(STDERR, Raw, formatEnv(), ch)
+const maxHeaderLen = 4096
+const maxPayloadLen = 32 * 1024 * 1024
 
-	cmd := exec.Command(name, args...)
-	stdinPipe, err := cmd.StdinPipe()
+// readMessage reads one LSP message. The bytes that were read are always returned in
+// raw, even when an error is reported: a broken frame has to be forwarded as it arrived
+// instead of being dropped or re-framed with a Content-Length it does not have.
+func readMessage(r *bufio.Reader) (Message, error) {
+	var message Message
+	for {
+		data, err := r.ReadBytes('\n')
+		message.raw = append(message.raw, data...)
+		if len(message.raw) > maxHeaderLen {
+			return message, errors.New("header too long")
+		}
+		if err != nil {
+			return message, err
+		}
+		if len(bytes.TrimSpace(data)) == 0 { // \r\n
+			break
+		}
+		// A header line always ends with \r\n. Anything else is output of the server
+		// that is not a message: stop here so that the next message starts at the next
+		// line instead of being swallowed by garbage that precedes it.
+		if !bytes.HasSuffix(data, []byte("\r\n")) {
+			return message, errors.New("invalid message header")
+		}
+	}
+	payloadSize := -1
+	for line := range strings.SplitSeq(string(message.raw), "\r\n") {
+		if line == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(key), "Content-Length") {
+			n, err := strconv.Atoi(strings.TrimSpace(value))
+			if err != nil {
+				return message, fmt.Errorf("failed to parse Content-Length: %v", err)
+			}
+			if n < 0 || n > maxPayloadLen {
+				return message, fmt.Errorf("invalid Content-Length: %v", n)
+			}
+			payloadSize = n
+		}
+	}
+	if payloadSize == -1 {
+		return message, errors.New("failed to find Content-Length")
+	}
+	if payloadSize == 0 {
+		return message, nil
+	}
+	message.payload = make([]byte, payloadSize)
+	n, err := io.ReadFull(r, message.payload)
+	message.payload = message.payload[:n]
+	message.raw = append(message.raw, message.payload...)
+	if err != nil {
+		return message, fmt.Errorf("failed to read payload: %w", err)
+	}
+	return message, nil
+}
+
+func writeAll(writer io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := writer.Write(data)
+		if err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+// transport relays one stream of the language server. The bytes are forwarded whatever
+// happens to them: a stream that stops being relayed would make the language server die
+// with SIGPIPE, so only a write error (the other side is gone) stops the relay.
+func transport(t StreamType, reader io.Reader, writer io.Writer, logger *slog.Logger) {
+	bufReader := bufio.NewReader(reader)
+	for {
+		if t == STDERR {
+			if !relayStderrLine(bufReader, writer, logger) {
+				return
+			}
+			continue
+		}
+		if !relayMessage(t, bufReader, writer, logger) {
+			return
+		}
+	}
+}
+
+// relayStderrLine relays one line of stderr and reports whether the relay can continue.
+func relayStderrLine(reader *bufio.Reader, writer io.Writer, logger *slog.Logger) bool {
+	line, err := reader.ReadBytes('\n')
+	if len(line) != 0 {
+		logMessage(logger, STDERR, Raw, string(line))
+		if writeErr := writeAll(writer, line); writeErr != nil {
+			if !errors.Is(writeErr, fs.ErrClosed) {
+				logError(logger, fmt.Errorf("failed to write stderr line: %v", writeErr))
+			}
+			return false
+		}
+	}
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, io.EOF), errors.Is(err, fs.ErrClosed):
+		// the last line of stderr need not be terminated by a newline
+		return false
+	default:
+		logError(logger, fmt.Errorf("failed to read stderr line: %v", err))
+		return false
+	}
+}
+
+// relayMessage relays one LSP message and reports whether the relay can continue.
+func relayMessage(t StreamType, reader *bufio.Reader, writer io.Writer, logger *slog.Logger) bool {
+	message, readErr := readMessage(reader)
+	if len(message.raw) == 0 {
+		// nothing was read: the stream ended or broke
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, fs.ErrClosed) {
+			logError(logger, fmt.Errorf("failed to read message: %v", readErr))
+		}
+		return false
+	}
+	if len(message.payload) != 0 || readErr == nil {
+		p := Json
+		if readErr != nil {
+			p = Invalid
+		}
+		logMessage(logger, t, p, string(message.payload))
+	}
+	if writeErr := writeAll(writer, message.raw); writeErr != nil {
+		if !errors.Is(writeErr, fs.ErrClosed) {
+			logError(logger, fmt.Errorf("failed to write message: %v", writeErr))
+		}
+		return false
+	}
+	switch {
+	case readErr == nil:
+		return true
+	case errors.Is(readErr, io.EOF), errors.Is(readErr, io.ErrUnexpectedEOF), errors.Is(readErr, fs.ErrClosed):
+		return false
+	default:
+		// the frame was malformed but its bytes were forwarded: resynchronize with it
+		logMessage(logger, t, Invalid, readErr.Error())
+		return true
+	}
+}
+
+// exitStatus returns the status to report for the language server. ok is false when the
+// command did not terminate with an exit status (a failure to wait for it).
+func exitStatus(cmd *exec.Cmd, waitErr error) (code int, message string, ok bool) {
+	if waitErr == nil {
+		return 0, fmt.Sprintf("command exited with: %d", cmd.ProcessState.ExitCode()), true
+	}
+	exitErr, isExit := errors.AsType[*exec.ExitError](waitErr)
+	if !isExit {
+		return 1, "", false
+	}
+	if status, isStatus := exitErr.Sys().(syscall.WaitStatus); isStatus && status.Signaled() {
+		return 128 + int(status.Signal()), fmt.Sprintf("command exited with signal: %s", status.Signal().String()), true
+	}
+	return exitErr.ExitCode(), fmt.Sprintf("command exited with: %d", exitErr.ExitCode()), true
+}
+
+func RunAndRecord(name string, args []string, recordEnv bool, logger *slog.Logger) int {
+	logMessage(logger, STDERR, RawStart, fmt.Sprintf("run: %s %s", name, args))
+	if recordEnv {
+		logMessage(logger, STDERR, Raw, formatEnv())
+	}
+
+	// The pipes are created here instead of with cmd.StdoutPipe so that cmd.Wait does
+	// not close them: the output that is still buffered in a pipe has to be recorded
+	// and relayed after the server has exited.
+	childStdin, ourStdin, err := os.Pipe()
 	if err != nil {
 		logError(logger, fmt.Errorf("failed to open stdin pipe: %v", err))
-		return
+		return 1
 	}
-	stdoutPipe, err := cmd.StdoutPipe()
+	defer func() { _ = ourStdin.Close() }()
+	ourStdout, childStdout, err := os.Pipe()
 	if err != nil {
 		logError(logger, fmt.Errorf("failed to open stdout pipe: %v", err))
-		return
+		return 1
 	}
-	stderrPipe, err := cmd.StderrPipe()
+	defer func() { _ = ourStdout.Close() }()
+	ourStderr, childStderr, err := os.Pipe()
 	if err != nil {
 		logError(logger, fmt.Errorf("failed to open stderr pipe: %v", err))
-		return
+		return 1
 	}
-	defer func() {
-		_ = stdinPipe.Close()
-		_ = stdoutPipe.Close()
-		_ = stderrPipe.Close()
-	}()
-	go intercept(ctx, STDIN, os.Stdin, stdinPipe, ch)
-	go intercept(ctx, STDOUT, stdoutPipe, os.Stdout, ch)
-	go intercept(ctx, STDERR, stderrPipe, os.Stderr, ch)
-	err = cmd.Start()
-	if err != nil {
+	defer func() { _ = ourStderr.Close() }()
+
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdin = childStdin
+	cmd.Stdout = childStdout
+	cmd.Stderr = childStderr
+	if err := cmd.Start(); err != nil {
 		logError(logger, fmt.Errorf("failed to start command: %v", err))
-		return
+		return 1
 	}
-	if err := cmd.Wait(); err != nil {
-		logError(logger, fmt.Errorf("failed to wait command: %v", err))
-		return
+	// the child has its own copies of these: keeping ours open would hide EOF from the relays
+	_ = childStdin.Close()
+	_ = childStdout.Close()
+	_ = childStderr.Close()
+
+	var output sync.WaitGroup
+	output.Go(func() { transport(STDOUT, ourStdout, os.Stdout, logger) })
+	output.Go(func() { transport(STDERR, ourStderr, os.Stderr, logger) })
+	go func() { // stdin may stay open for the whole session, so it is not joined here
+		transport(STDIN, os.Stdin, ourStdin, logger)
+		_ = ourStdin.Close() // deliver EOF to the language server
+	}()
+
+	// Relay the shutdown signals. The first one asks the language server to stop and a
+	// following one forces it: reading a single signal would leave the recorder
+	// unkillable as soon as the server ignored the first one.
+	var stopped atomic.Bool
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		shutdown := 0
+		for range sigCh {
+			if stopped.Load() {
+				return
+			}
+			shutdown++
+			sig := syscall.SIGTERM
+			if shutdown > 1 {
+				sig = syscall.SIGKILL
+			}
+			// The child may be reaped while the signal is being handled, and its id
+			// may be reused: never signal after the shutdown has started.
+			if stopped.Load() {
+				return
+			}
+			// Signal the whole process group so that the children of the language
+			// server stop too, and use SIGTERM even for SIGINT: SIGTERM is the signal
+			// servers handle to shut down gracefully.
+			if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {
+				_ = cmd.Process.Signal(sig)
+			}
+		}
+	}()
+
+	waitErr := cmd.Wait()
+	stopped.Store(true)
+	signal.Stop(sigCh)
+	close(sigCh)
+	_ = ourStdin.Close() // the server is gone: stop feeding it
+
+	// Collect the remaining output. The relays end by themselves at EOF, but a process
+	// that inherited the pipes never closes them, so give up after a bounded wait
+	// instead of blocking the user's shutdown on a process we do not own.
+	outputDone := make(chan struct{})
+	go func() { output.Wait(); close(outputDone) }()
+	drained := true
+	select {
+	case <-outputDone:
+	case <-time.After(shutdownGrace):
+		drained = false
+		// closing our ends unblocks the relays that are still waiting for data
+		_ = ourStdout.Close()
+		_ = ourStderr.Close()
+		<-outputDone
 	}
-	sendMessage(STDERR, RawEnd, fmt.Sprintf("command exited with: %d", cmd.ProcessState.ExitCode()), ch)
+
+	code, message, ok := exitStatus(cmd, waitErr)
+	if !drained {
+		// the stdin relay may still be writing to the log sink: do not add a record
+		return code
+	}
+	if !ok {
+		logError(logger, fmt.Errorf("failed to wait command: %v", waitErr))
+		return 1
+	}
+	logMessage(logger, STDERR, RawEnd, message)
+	return code
 }

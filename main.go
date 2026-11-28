@@ -4,19 +4,21 @@ import (
 	"bufio"
 	"compress/gzip"
 	"fmt"
-	"github.com/alecthomas/kong"
 	"io"
 	"log/slog"
 	"os"
 	"runtime/debug"
-	"strings"
+	"sync"
+
+	"github.com/alecthomas/kong"
 )
 
 type CLIRecord struct {
-	Log    string   `optional:"" default:"./lsp-recorder.log" help:"Log file path"`
-	Format string   `optional:"" enum:"text,json,json-gzip" default:"text" help:"Log file format ('text' or 'json' or 'json-gzip')"`
-	Bin    string   `arg:"" required:"" help:"Language Server executable path"`
-	Args   []string `arg:"" optional:"" help:"Additional options/arguments of Language Server"`
+	Log       string   `optional:"" default:"./lsp-recorder.log" help:"Log file path"`
+	Format    string   `optional:"" enum:"text,json,json-gzip" default:"json" help:"Log file format ('text' or 'json' or 'json-gzip')"`
+	Bin       string   `arg:"" required:"" help:"Language Server executable path"`
+	Args      []string `arg:"" optional:"" help:"Additional options/arguments of Language Server"`
+	RecordEnv bool     `optional:"" help:"Record environment variables"`
 }
 
 type CLIPrint struct {
@@ -53,31 +55,71 @@ func getVersion() string {
 	}
 }
 
+// logSink is the destination of the log writer. It guards the writer against a record
+// that is written after the log has been closed: the stdin relay may still be running
+// when the recorder shuts down, and writing to a closed gzip stream panics.
+type logSink struct {
+	mu     sync.Mutex
+	buf    *bufio.Writer
+	gzip   *gzip.Writer
+	closed bool
+}
+
+func (s *logSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return len(p), nil // the shutdown is over: drop what can no longer be flushed
+	}
+	if s.gzip != nil {
+		return s.gzip.Write(p)
+	}
+	return s.buf.Write(p)
+}
+
+func (s *logSink) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.gzip != nil {
+		if err := s.gzip.Close(); err != nil {
+			_ = s.buf.Flush()
+			return err
+		}
+	}
+	return s.buf.Flush()
+}
+
 func (r *CLIRecord) Run() error {
 	logFile, err := os.Create(r.Log)
 	if err != nil {
 		return fmt.Errorf("cannot open log file: %s, caused by %s\n", r.Log, err.Error())
 	}
-	defer func(logFile *os.File) {
-		_ = logFile.Close()
-	}(logFile)
+	defer func() { _ = logFile.Close() }()
 
+	sink := &logSink{buf: bufio.NewWriter(logFile)}
 	var handler slog.Handler
 	switch r.Format {
 	case "text":
-		handler = slog.NewTextHandler(logFile, nil)
+		handler = slog.NewTextHandler(sink, nil)
 	case "json":
-		handler = slog.NewJSONHandler(logFile, nil)
+		handler = slog.NewJSONHandler(sink, nil)
 	case "json-gzip":
-		gzipWriter := gzip.NewWriter(logFile)
-		defer func(gzipWriter *gzip.Writer) {
-			_ = gzipWriter.Close()
-		}(gzipWriter)
-		handler = slog.NewJSONHandler(gzipWriter, nil)
+		sink.gzip = gzip.NewWriter(sink.buf)
+		handler = slog.NewJSONHandler(sink, nil)
 	default:
-		panic("unknown format: " + r.Format)
+		return fmt.Errorf("unknown format: %s", r.Format)
 	}
-	Run(r.Bin, r.Args, slog.New(handler))
+	status := RunAndRecord(r.Bin, r.Args, r.RecordEnv, slog.New(handler))
+	if err := sink.Close(); err != nil {
+		return fmt.Errorf("cannot close log file: %s, caused by %s\n", r.Log, err.Error())
+	}
+	if status != 0 {
+		os.Exit(status)
+	}
 	return nil
 }
 
@@ -86,22 +128,18 @@ func (p *CLIPrint) Run() error {
 	if err != nil {
 		return fmt.Errorf("cannot open log file: %s, caused by %s\n", p.Log, err.Error())
 	}
-	defer func(file *os.File) {
-		_ = file.Close()
-	}(file)
+	defer func() { _ = file.Close() }()
 
-	var reader io.Reader
-	if strings.HasSuffix(p.Log, ".gz") {
-		r, err := gzip.NewReader(file)
+	bufReader := bufio.NewReader(file)
+	var reader io.Reader = bufReader
+	// detect the format by its content, not by the file name
+	if magic, err := bufReader.Peek(2); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
+		r, err := gzip.NewReader(bufReader)
 		if err != nil {
 			return fmt.Errorf("cannot open log file: %s, caused by %s\n", p.Log, err.Error())
 		}
-		defer func(r *gzip.Reader) {
-			_ = r.Close()
-		}(r)
+		defer func() { _ = r.Close() }()
 		reader = r
-	} else {
-		reader = bufio.NewReader(file)
 	}
 	err = Print(reader, os.Stdout)
 	if err != nil {

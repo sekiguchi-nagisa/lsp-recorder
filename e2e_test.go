@@ -179,7 +179,9 @@ func TestE2EKeepsEveryRecordOnFlood(t *testing.T) {
 
 	// a flood fast enough to still be queued when the language server exits
 	const messages = 200
-	script := fmt.Sprintf(`i=0; while [ $i -lt %d ]; do printf 'Content-Length: 1001\r\n\r\n{"a":"'; printf '%%01000d' $i; printf '"}'; i=$((i+1)); done`, messages)
+	// the payload is 1008 bytes long: the declared length has to match it, otherwise
+	// the stream desynchronises and the framing can no longer be parsed
+	script := fmt.Sprintf(`i=0; while [ $i -lt %d ]; do printf 'Content-Length: 1008\r\n\r\n{"a":"'; printf '%%01000d' $i; printf '"}'; i=$((i+1)); done`, messages)
 
 	res := runRecorder(t, nil, "record", "--format=json", "--log="+logPath, "--", "sh", "-c", script)
 	require.Equal(t, 0, res.exitCode, "stderr: %s", res.stderr)
@@ -194,7 +196,9 @@ func TestE2EGzipLogIsReadable(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "out.log")
 
 	const messages = 200
-	script := fmt.Sprintf(`i=0; while [ $i -lt %d ]; do printf 'Content-Length: 1001\r\n\r\n{"a":"'; printf '%%01000d' $i; printf '"}'; i=$((i+1)); done`, messages)
+	// the payload is 1008 bytes long: the declared length has to match it, otherwise
+	// the stream desynchronises and the framing can no longer be parsed
+	script := fmt.Sprintf(`i=0; while [ $i -lt %d ]; do printf 'Content-Length: 1008\r\n\r\n{"a":"'; printf '%%01000d' $i; printf '"}'; i=$((i+1)); done`, messages)
 
 	res := runRecorder(t, nil, "record", "--format=json-gzip", "--log="+logPath, "--", "sh", "-c", script)
 	require.Equal(t, 0, res.exitCode, "stderr: %s", res.stderr)

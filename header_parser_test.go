@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,97 +23,135 @@ import (
 // covered by the e2e tests in e2e_test.go instead, so that it survives a rewrite of these
 // internals.
 
-func TestParserSuccess(t *testing.T) {
+func TestReadMessageReturnsPayload(t *testing.T) {
 	for _, tc := range []struct {
-		header string
-		want   int
+		input   string
+		payload string
 	}{
-		{"Content-Length: 123\r\n\r\n", 123},
-		{"content-length: 123\r\n\r\n", 123},
-		{"CONTENT-LENGTH: 123\r\n\r\n", 123},
-		{"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 123\r\n\r\n", 123},
-		{"Content-Length: 123\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n", 123},
-		{"Content-Length: 0\r\n\r\n", 0},
-		{"garbage\r\nContent-Length: 123\r\n\r\n", 123},
+		{"Content-Length: 2\r\n\r\n{}", "{}"},
+		{"content-length: 3\r\n\r\n[1]", "[1]"},
+		{"CONTENT-LENGTH: 3\r\n\r\n[1]", "[1]"},
+		{"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}", "{}"},
+		{"Content-Length: 2\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}", "{}"},
+		{"Content-Length: 0\r\n\r\n", ""},
 	} {
-		parser := NewContentHeaderParser()
-		buf := bytes.Buffer{}
-		var n int
-		var e error
-		for i := 0; i < len(tc.header); i++ {
-			buf.WriteByte(tc.header[i])
-			n, e = parser.Parse(&buf)
-			if i < len(tc.header)-1 {
-				assert.Equal(t, -1, n, fmt.Sprintf("%q: failed at: %d (%c)", tc.header, i, tc.header[i]))
-				assert.ErrorIs(t, e, io.EOF, fmt.Sprintf("%q: failed at: %d (%c)", tc.header, i, tc.header[i]))
-			}
-		}
-		assert.Equal(t, tc.want, n, "%q", tc.header)
-		assert.NoError(t, e, "%q", tc.header)
+		message, err := readMessage(bufio.NewReader(strings.NewReader(tc.input)))
+		require.NoError(t, err, "%q", tc.input)
+		assert.Equal(t, tc.payload, string(message.payload), "%q", tc.input)
+		assert.Equal(t, tc.input, string(message.raw), "the read bytes must be kept verbatim")
 	}
 }
 
-func TestParserFailure(t *testing.T) {
+// Every byte has to be forwarded, whatever the frame looks like: the relay must never
+// re-frame a message or drop a partial one.
+func TestReadMessageForwardsVerbatim(t *testing.T) {
+	for _, input := range []string{
+		"Content-Length: 2\r\n\r\n{}",
+		"Content-Length: 2\r\n\r\n{}Content-Length: 3\r\n\r\n[1]",
+		"content-length: 2\r\n\r\n{}",
+		"Content-Length: 10\r\n\r\n{}", // truncated: the stream is forwarded as is
+		"garbage\r\nContent-Length: 2\r\n\r\n{}",
+		"garbage without newline",
+		"",
+	} {
+		reader := bufio.NewReader(strings.NewReader(input))
+		out := &bytes.Buffer{}
+		for {
+			message, err := readMessage(reader)
+			require.NoError(t, writeAll(out, message.raw), "%q", input)
+			if err != nil {
+				break
+			}
+		}
+		assert.Equal(t, input, out.String(), "the input must be forwarded verbatim: %q", input)
+	}
+}
+
+func TestReadMessageRejectsInvalidLength(t *testing.T) {
 	for _, header := range []string{
 		"Content-Length: abc\r\n\r\n",
 		"Content-Length: -1\r\n\r\n",
 		"Content-Length: \r\n\r\n",
 		"X-Foo: 1\r\n\r\n",
 	} {
-		parser := NewContentHeaderParser()
-		_, err := parser.Parse(bytes.NewBufferString(header))
+		message, err := readMessage(bufio.NewReader(strings.NewReader(header)))
 		assert.Error(t, err, "%q must be rejected", header)
+		assert.Equal(t, header, string(message.raw), "%q: the bytes must be kept for forwarding", header)
 	}
 }
 
-func TestParserRejectsHugeContentLength(t *testing.T) {
-	parser := NewContentHeaderParser()
-	_, err := parser.Parse(bytes.NewBufferString("Content-Length: 1000000000\r\n\r\n"))
+func TestReadMessageRejectsHugeContentLength(t *testing.T) {
+	message, err := readMessage(bufio.NewReader(strings.NewReader("Content-Length: 1000000000\r\n\r\n")))
 	require.Error(t, err, "the declared size must be bounded instead of allocated")
+	assert.Empty(t, message.payload, "nothing may be allocated for a rejected size")
 }
 
-func TestInterceptStopsOnEOF(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel) // stop a spinning intercept when this test fails
+func TestReadMessageRejectsHugeHeader(t *testing.T) {
+	_, err := readMessage(bufio.NewReader(strings.NewReader(strings.Repeat("X-Foo: bar\r\n", 1024))))
+	require.Error(t, err, "an endless header must be rejected")
+}
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		intercept(ctx, STDIN, strings.NewReader(""), io.Discard, make(chan LogData, 8))
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("intercept did not return on EOF (it must stop instead of spinning)")
+// The relay stops when the input ends, not by spinning on it.
+func TestTransportStopsOnEOF(t *testing.T) {
+	for _, stream := range []StreamType{STDIN, STDOUT, STDERR} {
+		out, records := transportForTest(t, stream, strings.NewReader(""))
+		assert.Empty(t, out)
+		assert.Empty(t, records)
 	}
 }
 
-func TestInterceptForwardsBytesUnchanged(t *testing.T) {
+func TestTransportForwardsBytesUnchanged(t *testing.T) {
 	for _, input := range []string{
 		"Content-Length: 2\r\n\r\n{}",
 		"Content-Length: 2\r\n\r\n{}Content-Length: 3\r\n\r\n[1]",
 		"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}",
-		"Content-Length: 2\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}",
 		"content-length: 2\r\n\r\n{}",
 		"Content-Length: 0\r\n\r\n",
-		"Content-Length: 10\r\n\r\n{}", // truncated: the stream must still be forwarded as is
+		"Content-Length: 10\r\n\r\n{}", // truncated
 		"garbage\r\nContent-Length: 2\r\n\r\n{}",
 		"garbage without newline",
 		"",
 	} {
-		out, _ := interceptForTest(t, STDIN, strings.NewReader(input))
+		out, _ := transportForTest(t, STDIN, strings.NewReader(input))
 		assert.Equal(t, input, out, "the input must be forwarded verbatim: %q", input)
 	}
 }
 
-func TestInterceptForwardsStderr(t *testing.T) {
-	out, records := interceptForTest(t, STDERR, strings.NewReader("plain text\n"))
+// A frame that follows non-framed output must still be forwarded and recorded: a single
+// malformed frame used to end the relay and make the language server die of SIGPIPE.
+func TestTransportResynchronisesAfterGarbage(t *testing.T) {
+	const garbage = "plain text, not lsp\n"
+	message := "Content-Length: 2\r\n\r\n{}"
+
+	out, records := transportForTest(t, STDOUT, strings.NewReader(garbage+message))
+	assert.Equal(t, garbage+message, out, "the frame after the garbage must reach the client")
+
+	var payloads []string
+	for _, v := range records {
+		if v.PayloadType == Json {
+			payloads = append(payloads, v.Payload)
+		}
+	}
+	assert.Equal(t, []string{"{}"}, payloads, "the message after the garbage must be recorded")
+}
+
+func TestTransportForwardsStderr(t *testing.T) {
+	out, records := transportForTest(t, STDERR, strings.NewReader("plain text\n"))
 	assert.Equal(t, "plain text\n", out)
 	require.Len(t, records, 1)
 	assert.Equal(t, Raw, records[0].PayloadType)
 }
 
-func TestInterceptRecordsAllMessages(t *testing.T) {
+// The last stderr line of a server needs no trailing newline; it is not an error.
+func TestTransportForwardsUnterminatedStderr(t *testing.T) {
+	out, records := transportForTest(t, STDERR, strings.NewReader("no newline"))
+	assert.Equal(t, "no newline", out)
+	require.Len(t, records, 1)
+	assert.Equal(t, Raw, records[0].PayloadType)
+	assert.Equal(t, "no newline", records[0].Payload)
+}
+
+func TestTransportRecordsAllMessages(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		input  string
@@ -131,7 +171,7 @@ func TestInterceptRecordsAllMessages(t *testing.T) {
 			if tc.chunk > 0 {
 				reader = &chunkedReader{data: []byte(tc.input), size: tc.chunk}
 			}
-			out, records := interceptForTest(t, STDIN, reader)
+			out, records := transportForTest(t, STDIN, reader)
 			assert.Equal(t, tc.input, out, "the input must be forwarded verbatim")
 
 			var payloads []string
@@ -145,14 +185,14 @@ func TestInterceptRecordsAllMessages(t *testing.T) {
 	}
 }
 
-func TestInterceptRecordsTruncatedPayload(t *testing.T) {
+func TestTransportRecordsTruncatedPayload(t *testing.T) {
 	input := "Content-Length: 10\r\n\r\n{}"
-	out, records := interceptForTest(t, STDIN, strings.NewReader(input))
+	out, records := transportForTest(t, STDIN, strings.NewReader(input))
 	assert.Equal(t, input, out, "the truncated stream must be forwarded verbatim")
 
 	require.Len(t, records, 1)
 	assert.Equal(t, Invalid, records[0].PayloadType)
-	assert.NotEmpty(t, records[0].Payload, "the reason of the truncation must be recorded")
+	assert.Equal(t, "{}", records[0].Payload)
 }
 
 func TestLogDataStringKeepsBrokenJSON(t *testing.T) {
@@ -193,7 +233,7 @@ func TestLogErrorRecordsTimestampAndErrorPayload(t *testing.T) {
 }
 
 func TestPayloadTypeUnmarshal(t *testing.T) {
-	for _, p := range []PayloadType{Invalid, Json, Raw, RawStart, RawEnd} {
+	for _, p := range []PayloadType{Invalid, Json, Raw, RawStart, RawEnd, Error} {
 		var got PayloadType
 		require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf("%q", p.String())), &got), p.String())
 		assert.Equal(t, p, got)
@@ -205,40 +245,56 @@ func TestPayloadTypeUnmarshal(t *testing.T) {
 	assert.Equal(t, "error", got.String())
 }
 
-// interceptForTest runs intercept on the input and returns the forwarded bytes and the records.
-// It always fails instead of hanging: broken EOF handling makes intercept spin forever.
-func interceptForTest(t *testing.T, stream StreamType, reader io.Reader) (string, []LogData) {
+// transportForTest runs transport on the input and returns the forwarded bytes and the
+// records. It fails instead of hanging when the relay does not stop at the end of input.
+func transportForTest(t *testing.T, stream StreamType, reader io.Reader) (string, []LogData) {
 	t.Helper()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel() // do not leave a broken intercept spinning after the test
-
 	out := &bytes.Buffer{}
-	ch := make(chan LogData, 128)
+	handler := &logDataHandler{}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		intercept(ctx, stream, reader, out, ch)
+		transport(stream, reader, out, slog.New(handler))
 	}()
 
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		// unblock (and so finish) a broken intercept instead of leaking it into other tests
-		go func() {
-			for range ch {
-			}
-		}()
-		t.Fatal("intercept did not stop after the input was exhausted (EOF is not handled)")
+		t.Fatal("transport did not stop after the input was exhausted")
 	}
 
-	close(ch)
-	records := make([]LogData, 0, len(ch))
-	for v := range ch {
-		records = append(records, v)
-	}
-	return out.String(), records
+	return out.String(), handler.entries
 }
+
+// logDataHandler turns the logged records back into LogData for inspection.
+type logDataHandler struct {
+	mu      sync.Mutex
+	entries []LogData
+}
+
+func (h *logDataHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *logDataHandler) Handle(_ context.Context, r slog.Record) error {
+	entry := LogData{Payload: r.Message}
+	r.Attrs(func(a slog.Attr) bool {
+		switch a.Key {
+		case "type":
+			_ = entry.StreamType.UnmarshalJSON([]byte(fmt.Sprintf("%q", a.Value.String())))
+		case "payload":
+			_ = entry.PayloadType.UnmarshalJSON([]byte(fmt.Sprintf("%q", a.Value.String())))
+		}
+		return true
+	})
+	h.mu.Lock()
+	h.entries = append(h.entries, entry)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *logDataHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *logDataHandler) WithGroup(string) slog.Handler { return h }
 
 // chunkedReader returns at most size bytes per Read to force arbitrary byte boundaries.
 type chunkedReader struct {
