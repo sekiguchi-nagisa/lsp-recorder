@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -46,7 +47,7 @@ func runTests(m *testing.M) int {
 	defer func() { _ = os.RemoveAll(dir) }()
 
 	recorderBin = filepath.Join(dir, "lsp-recorder")
-	build := exec.Command("go", "build", "-o", recorderBin, ".")
+	build := buildRecorder(recorderBin)
 	build.Stdout = os.Stderr
 	build.Stderr = os.Stderr
 	if err := build.Run(); err != nil {
@@ -54,6 +55,47 @@ func runTests(m *testing.M) int {
 		return 1
 	}
 	return m.Run()
+}
+
+// buildRecorder returns the command that builds lsp-recorder for the e2e tests.
+//
+// The command has to be built by the toolchain that compiled this test binary. A go command
+// taken from PATH may belong to another installation: an IDE that runs the tests with a
+// selected SDK exports GOROOT for that SDK but leaves PATH alone, so a newer go command ends
+// up driving the compile tool of the SDK and fails with
+// `compile: version "go1.x" does not match go tool version "go1.y"`.
+// The go command inside this binary's GOROOT is the one that built it, so use that one and keep
+// GOROOT aligned with it.
+func buildRecorder(output string) *exec.Cmd {
+	goroot := runtime.GOROOT()
+	goBin := filepath.Join(goroot, "bin", "go")
+	if _, err := os.Stat(goBin); err != nil {
+		// GOROOT may be unknown or stripped of bin/go: fall back to PATH, but then the go
+		// command must resolve its own GOROOT, otherwise the mismatch above comes back.
+		cmd := exec.Command("go", "build", "-o", output, ".")
+		cmd.Env = unsetEnv(os.Environ(), "GOROOT")
+		return cmd
+	}
+	cmd := exec.Command(goBin, "build", "-o", output, ".")
+	cmd.Env = setEnv(os.Environ(), "GOROOT", goroot)
+	return cmd
+}
+
+// setEnv returns env with name set to value, replacing any existing value.
+func setEnv(env []string, name, value string) []string {
+	return append(unsetEnv(env, name), name+"="+value)
+}
+
+// unsetEnv returns env without the variable name.
+func unsetEnv(env []string, name string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		if key, _, ok := strings.Cut(entry, "="); ok && key == name {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func TestE2EForwardsMessagesVerbatim(t *testing.T) {
