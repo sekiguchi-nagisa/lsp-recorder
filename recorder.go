@@ -138,7 +138,7 @@ func transport(t StreamType, reader io.Reader, writer io.Writer, logger *slog.Lo
 func relayStderrLine(reader *bufio.Reader, writer io.Writer, logger *slog.Logger) bool {
 	line, err := reader.ReadBytes('\n')
 	if len(line) != 0 {
-		logMessage(logger, STDERR, Raw, string(line))
+		logMessage(logger, STDERR, Raw, strings.TrimSuffix(string(line), "\n"))
 		if writeErr := writeAll(writer, line); writeErr != nil {
 			if !errors.Is(writeErr, fs.ErrClosed) {
 				logError(logger, fmt.Errorf("failed to write stderr line: %v", writeErr))
